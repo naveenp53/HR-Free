@@ -4,18 +4,25 @@ import frappe
 from frappe.query_builder.functions import Sum
 from frappe.utils import flt, getdate
 
+from india_payroll.india_payroll.company_settings import is_statutory_enabled
+from india_payroll.india_payroll.utils import get_slip_ssa_values
+
 PT_SALARY_COMPONENT = "Professional Tax"
 
 # ---------------------------------------------------------------------------
 # State-wise Professional Tax configuration
 #
 # Each entry supports:
-#   frequency   : "monthly" | "half-yearly"
+#   frequency   : "monthly" | "half-yearly" | "yearly"
 #   slabs       : ordered list of {"upto": int_or_None, "amount": int}
 #                 Slabs are evaluated in order; the first whose `upto` value
 #                 is >= gross salary (or is None, meaning "above all") wins.
+#                 A slab may carry `month_amounts` ({month: amount}) for months
+#                 charged differently, e.g. {2: 300} for the February ₹300 rule.
+#   revisions (optional):
+#     list of {"effective_from": "YYYY-MM-DD", ...} overrides applied to
+#     salary slips starting on or after that date
 #   special_rules (optional):
-#     february_amount      : amount charged in February (Maharashtra ₹300 rule)
 #     women_exemption_upto : women earning ≤ this value are fully exempt
 # ---------------------------------------------------------------------------
 STATE_PT_CONFIG = {
@@ -33,25 +40,15 @@ STATE_PT_CONFIG = {
 	"Assam": {
 		"frequency": "monthly",
 		"slabs": [
-			{"upto": 10000, "amount": 0},
-			{"upto": 15000, "amount": 150},
+			{"upto": 15000, "amount": 0},
 			{"upto": 25000, "amount": 180},
 			{"upto": None, "amount": 208},
-		],
-	},
-	"Bihar": {
-		"frequency": "monthly",
-		"slabs": [
-			{"upto": 25000, "amount": 0},
-			{"upto": None, "amount": 200},
 		],
 	},
 	"Gujarat": {
 		"frequency": "monthly",
 		"slabs": [
-			{"upto": 5999, "amount": 0},
-			{"upto": 8999, "amount": 80},
-			{"upto": 11999, "amount": 150},
+			{"upto": 11999, "amount": 0},
 			{"upto": None, "amount": 200},
 		],
 	},
@@ -59,15 +56,17 @@ STATE_PT_CONFIG = {
 		"frequency": "monthly",
 		"slabs": [
 			{"upto": 25000, "amount": 0},
-			{"upto": None, "amount": 100},
+			{"upto": 41666, "amount": 100},
+			{"upto": 66666, "amount": 150},
+			{"upto": 83333, "amount": 175},
+			{"upto": None, "amount": 208, "month_amounts": {3: 212}},
 		],
 	},
 	"Karnataka": {
 		"frequency": "monthly",
 		"slabs": [
-			{"upto": 25000, "amount": 0},
-			{"upto": 41666, "amount": 150},
-			{"upto": None, "amount": 200},
+			{"upto": 24999, "amount": 0},
+			{"upto": None, "amount": 200, "month_amounts": {2: 300}},
 		],
 	},
 	"Madhya Pradesh": {
@@ -75,27 +74,24 @@ STATE_PT_CONFIG = {
 		"slabs": [
 			{"upto": 18750, "amount": 0},
 			{"upto": 25000, "amount": 125},
-			{"upto": 33333, "amount": 167},
-			{"upto": None, "amount": 208},
+			{"upto": 33333, "amount": 166, "month_amounts": {3: 174}},
+			{"upto": None, "amount": 208, "month_amounts": {3: 212}},
 		],
 	},
 	"Maharashtra": {
 		"frequency": "monthly",
-		# Slabs represent normal (non-February) amounts.
-		# For salaries > ₹10,000 the February rule applies (see special_rules).
-		# Women earning ≤ ₹10,000/month are fully exempt.
+		# From 1 April 2023, women earning ≤ ₹25,000/month are fully exempt.
 		"slabs": [
 			{"upto": 7500, "amount": 0},
 			{"upto": 10000, "amount": 175},
-			{"upto": None, "amount": 200},
+			# ₹300 replaces ₹200 in February so that the annual total
+			# reaches the ₹2,500 constitutional cap:
+			# 11 months * ₹200 + February * ₹300 = ₹2,500
+			{"upto": None, "amount": 200, "month_amounts": {2: 300}},
 		],
 		"special_rules": {
-			# ₹300 replaces ₹200 for the highest slab in February so that
-			# the annual total reaches the ₹2,500 constitutional cap:
-			# 11 months * ₹200 + February * ₹300 = ₹2,500
-			"february_amount": 300,
 			# Women earning up to this monthly gross are fully exempt
-			"women_exemption_upto": 10000,
+			"women_exemption_upto": 25000,
 		},
 	},
 	"Meghalaya": {
@@ -111,17 +107,19 @@ STATE_PT_CONFIG = {
 			{"upto": 29166, "amount": 125},
 			{"upto": 33333, "amount": 150},
 			{"upto": 37500, "amount": 175},
+			{"upto": 41666, "amount": 200},
 			{"upto": None, "amount": 208},
 		],
 	},
 	"Odisha": {
 		"frequency": "monthly",
 		"slabs": [
-			{"upto": 13304, "amount": 0},
+			{"upto": 13333, "amount": 0},
 			{"upto": 25000, "amount": 125},
-			{"upto": 41666, "amount": 167},
-			{"upto": None, "amount": 208},
+			{"upto": None, "amount": 200, "month_amounts": {3: 300}},
 		],
+		# Professional Tax repealed in Odisha from 1 April 2026
+		"revisions": [{"effective_from": "2026-04-01", "slabs": []}],
 	},
 	"Sikkim": {
 		"frequency": "monthly",
@@ -151,21 +149,36 @@ STATE_PT_CONFIG = {
 	"West Bengal": {
 		"frequency": "monthly",
 		"slabs": [
-			{"upto": 8500, "amount": 0},
-			{"upto": 10000, "amount": 90},
+			{"upto": 10000, "amount": 0},
 			{"upto": 15000, "amount": 110},
 			{"upto": 25000, "amount": 130},
 			{"upto": 40000, "amount": 150},
 			{"upto": None, "amount": 200},
 		],
+		"revisions": [
+			{
+				"effective_from": "2026-10-01",
+				"slabs": [
+					{"upto": 20000, "amount": 0},
+					{"upto": 30000, "amount": 100},
+					{"upto": 50000, "amount": 140},
+					{"upto": 100000, "amount": 170},
+					{"upto": None, "amount": 208},
+				],
+			}
+		],
 	},
+	# ------------------------------------------------------------------
+	# Half-yearly states (slabs on half-yearly income)
+	# ------------------------------------------------------------------
 	"Tamil Nadu": {
 		"frequency": "half-yearly",
+		# Rates vary by local body; these are Greater Chennai Corporation's
 		"slabs": [
 			{"upto": 21000, "amount": 0},
-			{"upto": 30000, "amount": 135},
-			{"upto": 45000, "amount": 315},
-			{"upto": 60000, "amount": 690},
+			{"upto": 30000, "amount": 180},
+			{"upto": 45000, "amount": 425},
+			{"upto": 60000, "amount": 930},
 			{"upto": 75000, "amount": 1025},
 			{"upto": None, "amount": 1250},
 		],
@@ -174,13 +187,24 @@ STATE_PT_CONFIG = {
 		"frequency": "half-yearly",
 		"slabs": [
 			{"upto": 11999, "amount": 0},
-			{"upto": 17999, "amount": 120},
-			{"upto": 29999, "amount": 180},
-			{"upto": 44999, "amount": 480},
-			{"upto": 59999, "amount": 720},
-			{"upto": 74999, "amount": 1080},
-			{"upto": 99999, "amount": 1440},
-			{"upto": None, "amount": 1560},
+			{"upto": 17999, "amount": 320},
+			{"upto": 29999, "amount": 450},
+			{"upto": 44999, "amount": 600},
+			{"upto": 99999, "amount": 750},
+			{"upto": 124999, "amount": 1000},
+			{"upto": None, "amount": 1250},
+		],
+	},
+	# ------------------------------------------------------------------
+	# Yearly states (slabs on annual income)
+	# ------------------------------------------------------------------
+	"Bihar": {
+		"frequency": "yearly",
+		"slabs": [
+			{"upto": 300000, "amount": 0},
+			{"upto": 500000, "amount": 1000},
+			{"upto": 1000000, "amount": 2000},
+			{"upto": None, "amount": 2500},
 		],
 	},
 }
@@ -188,19 +212,23 @@ STATE_PT_CONFIG = {
 
 def apply_professional_tax(doc, method=None) -> None:
 	"""
-	Salary Slip — before_save hook.
+	Salary Slip regional deduction hook (see apply_regional_deductions).
 
 	Computes and injects the correct Professional Tax deduction for the
 	employee based on their employment state (set on Salary Structure
-	Assignment).  Recalculates total_deduction and net_pay after injection.
+	Assignment).
+
+	Only mutates ``doc.deductions``; the slip's ``set_net_pay`` (which runs
+	immediately after this hook in ``calculate_net_pay``) recomputes totals.
 	"""
-	if not frappe.db.get_single_value("Payroll Settings", "enable_professional_tax"):
+	if not is_statutory_enabled("professional_tax", doc.company):
+		_update_pt_in_salary_slip(doc, 0)
 		return
 
 	if not doc.salary_structure:
 		return
 
-	employment_state = _get_employment_state(doc)
+	employment_state = get_slip_ssa_values(doc, ["employment_state"]).get("employment_state")
 
 	if not employment_state or employment_state not in STATE_PT_CONFIG:
 		return
@@ -216,12 +244,12 @@ def apply_professional_tax(doc, method=None) -> None:
 		)
 		return
 
-	state_config = STATE_PT_CONFIG[employment_state]
+	state_config = _get_state_config(employment_state, getdate(doc.start_date))
 	gender = frappe.db.get_value("Employee", doc.employee, "gender")
 	payroll_month = getdate(doc.start_date).month
 
-	if state_config["frequency"] == "half-yearly":
-		pt_amount = _compute_pt_half_yearly(doc, state_config)
+	if state_config["frequency"] in ("half-yearly", "yearly"):
+		pt_amount = _compute_pt_periodic(doc, state_config)
 	else:
 		pt_amount = _compute_pt_monthly(flt(doc.gross_pay), state_config, payroll_month, gender)
 
@@ -236,7 +264,7 @@ def validate_employment_state(doc, method=None) -> None:
 	employment_state set. A warning (not a hard error) is shown so that
 	users can still save assignments for states not yet covered by PT rules.
 	"""
-	if not frappe.db.get_single_value("Payroll Settings", "enable_professional_tax"):
+	if not is_statutory_enabled("professional_tax", doc.company):
 		return
 
 	if frappe.flags.in_test:
@@ -252,21 +280,15 @@ def validate_employment_state(doc, method=None) -> None:
 		)
 
 
-def _get_employment_state(doc) -> str | None:
-	"""
-	Return the employment_state from the given Salary Structure Assignment.
-	"""
+def _get_state_config(state: str, date: datetime.date) -> dict:
+	"""Return the state's configuration with the revision in force on `date` applied."""
+	state_config = STATE_PT_CONFIG[state]
+	revisions = [r for r in state_config.get("revisions", []) if getdate(r["effective_from"]) <= date]
+	if not revisions:
+		return state_config
 
-	return frappe.db.get_value(
-		"Salary Structure Assignment",
-		filters={
-			"employee": doc.employee,
-			"company": doc.company,
-			"from_date": ("<=", doc.start_date),
-			"salary_structure": doc.salary_structure,
-		},
-		fieldname="employment_state",
-	)
+	latest = max(revisions, key=lambda r: getdate(r["effective_from"]))
+	return {**state_config, **latest}
 
 
 def _compute_pt_monthly(gross_pay: float, state_config: dict, month: int, gender: str) -> float:
@@ -274,8 +296,8 @@ def _compute_pt_monthly(gross_pay: float, state_config: dict, month: int, gender
 	Return the Professional Tax amount for a monthly-frequency state.
 
 	Handles:
-	  • Maharashtra women exemption (≤ ₹10,000 gross → exempt)
-	  • Maharashtra February rule (₹300 instead of ₹200 for highest slab)
+	  • Maharashtra women exemption (≤ ₹25,000 gross → exempt)
+	  • Month-specific amounts (e.g. ₹300 instead of ₹200 in February)
 	"""
 	special_rules = state_config.get("special_rules", {})
 
@@ -284,25 +306,17 @@ def _compute_pt_monthly(gross_pay: float, state_config: dict, month: int, gender
 	if women_upto and gender == "Female" and gross_pay <= women_upto:
 		return 0.0
 
-	pt_amount = _slab_amount(gross_pay, state_config["slabs"])
-
-	# Maharashtra February rule: employees in the highest slab pay ₹300
-	# instead of ₹200 so that the annual total equals ₹2,500.
-	feb_amount = special_rules.get("february_amount")
-	if feb_amount and month == 2 and _is_highest_slab(gross_pay, state_config["slabs"]):
-		pt_amount = feb_amount
-
-	return flt(pt_amount)
+	return _slab_amount(gross_pay, state_config["slabs"], month)
 
 
-def _compute_pt_half_yearly(doc, state_config: dict) -> float:
+def _compute_pt_periodic(doc, state_config: dict) -> float:
 	"""
 	Return the Professional Tax to deduct in this salary slip for a
-	half-yearly-frequency state.
+	half-yearly or yearly frequency state.
 
 	Strategy (incremental deduction):
-	  1. Determine the April-September or October-March period containing
-		 the salary slip.
+	  1. Determine the period containing the salary slip: April-September
+		 or October-March for half-yearly states, April-March for yearly.
 	  2. Sum gross_pay from all *submitted* slips in that period (excluding
 		 the current slip, which may not be submitted yet).
 	  3. Add the current slip's gross_pay to get the cumulative figure.
@@ -310,7 +324,10 @@ def _compute_pt_half_yearly(doc, state_config: dict) -> float:
 	  5. Subtract PT already deducted in earlier slips of the same period.
 	  6. The remainder is this month's PT (minimum 0).
 	"""
-	period_start, period_end = _half_year_period(getdate(doc.start_date))
+	if state_config["frequency"] == "yearly":
+		period_start, period_end = _fiscal_year_period(getdate(doc.start_date))
+	else:
+		period_start, period_end = _half_year_period(getdate(doc.start_date))
 
 	prior_gross = _cumulative_gross(doc.employee, period_start, period_end, exclude=doc.name)
 	cumulative_gross = flt(prior_gross) + flt(doc.gross_pay)
@@ -330,6 +347,11 @@ def _half_year_period(date: datetime.date) -> tuple[datetime.date, datetime.date
 		return datetime.date(year, 10, 1), datetime.date(year + 1, 3, 31)
 	else:
 		return datetime.date(year - 1, 10, 1), datetime.date(year, 3, 31)
+
+
+def _fiscal_year_period(date: datetime.date) -> tuple[datetime.date, datetime.date]:
+	start_year = date.year if date.month >= 4 else date.year - 1
+	return datetime.date(start_year, 4, 1), datetime.date(start_year + 1, 3, 31)
 
 
 def _cumulative_gross(
@@ -390,8 +412,10 @@ def _cumulative_pt_deducted(
 def _update_pt_in_salary_slip(doc, pt_amount: float) -> None:
 	"""
 	Remove any existing Professional Tax deduction row and add a fresh one
-	for `pt_amount`.  Then recalculate total_deduction and net_pay so that
-	downstream processing sees correct figures.
+	for `pt_amount`.
+
+	Only mutates ``doc.deductions``; the slip's ``set_net_pay`` (which runs
+	immediately after this hook in ``calculate_net_pay``) recomputes totals.
 	"""
 	# Remove any existing PT row (e.g. from a previous save or manual entry)
 	doc.deductions = [d for d in doc.deductions if d.salary_component != PT_SALARY_COMPONENT]
@@ -405,29 +429,14 @@ def _update_pt_in_salary_slip(doc, pt_amount: float) -> None:
 			},
 		)
 
-	# Recalculate running totals
-	doc.total_deduction = sum(flt(d.amount) for d in doc.deductions if not d.do_not_include_in_total)
-	doc.net_pay = flt(doc.gross_pay) - flt(doc.total_deduction)
-	if hasattr(doc, "rounded_total"):
-		doc.rounded_total = round(doc.net_pay)
 
-
-def _slab_amount(salary: float, slabs: list[dict]) -> float:
+def _slab_amount(salary: float, slabs: list[dict], month: int | None = None) -> float:
 	"""
 	Return the PT amount for `salary` by scanning slabs in order.
 	The first slab whose `upto` is None (unbounded) or >= salary is selected.
+	If the slab defines a different amount for `month`, that amount is returned.
 	"""
 	for slab in slabs:
 		if slab["upto"] is None or flt(salary) <= slab["upto"]:
-			return flt(slab["amount"])
+			return flt(slab.get("month_amounts", {}).get(month, slab["amount"]))
 	return 0.0
-
-
-def _is_highest_slab(salary: float, slabs: list[dict]) -> bool:
-	"""
-	Return True if `salary` falls in the last (unbounded) slab.
-	Used to apply the Maharashtra February rule only to the ₹200 slab,
-	not to the ₹175 or ₹0 slabs.
-	"""
-	bounded = [s for s in slabs if s["upto"] is not None]
-	return bool(bounded) and flt(salary) > bounded[-1]["upto"]
